@@ -1,0 +1,106 @@
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+import re
+
+
+LABELS = ("angry", "happy", "sad", "normal")
+EMOTIONS = {"ang": 0, "hap": 1, "exc": 1, "sad": 2, "neu": 3}
+SESSIONS = {"train": (1, 2, 3), "validation": (4,), "test": (5,)}
+DATASET_NAME = "IEMOCAP_full_release"
+ANNOTATION = re.compile(r"^\[[^\]]+\]\s+(\S+)\s+(\w+)\s+\[")
+TRANSCRIPT = re.compile(r"^(\S+)\s+\[[^\]]+\]:\s*(.*)$")
+CLIP_TIME = re.compile(r"^(\S+_([FM])\d+)\s+\[([\d.]+)\s*-\s*([\d.]+)\]")
+NON_SPEECH = re.compile(r"\[[^\]]*\]")
+
+
+@dataclass(frozen=True)
+class Utterance:
+    id: str
+    label: int
+    text: str
+    audio: Path
+
+
+@dataclass(frozen=True)
+class DialogueClip:
+    id: str
+    audio: Path
+    speaker: str
+    start: float
+    end: float
+
+
+def dialogue_clips(root, split):
+    """Read timings for all recorded turns, including turns outside the four scored classes."""
+    clips = []
+    for number in SESSIONS[split]:
+        session = root / f"Session{number}"
+        for path in sorted((session / "dialog/transcriptions").glob("Ses*.txt")):
+            for line in path.read_text(encoding="utf-8-sig").splitlines():
+                match = CLIP_TIME.match(line)
+                if not match:
+                    continue
+                key, speaker, start, end = match.groups()
+                audio = session / "sentences/wav" / path.stem / f"{key}.wav"
+                if audio.is_file():
+                    clips.append(DialogueClip(key, audio, speaker, float(start), float(end)))
+    if not clips or len({clip.id for clip in clips}) != len(clips):
+        raise ValueError(f"Missing or duplicate dialogue clips for {split}")
+    return clips
+
+
+def clean_text(text):
+    text = " ".join(NON_SPEECH.sub(" ", text).split())
+    return text if any(character.isalnum() for character in text) else ""
+
+
+def find_dataset(path):
+    path = path.resolve()
+    for candidate in (path, path / DATASET_NAME, path / DATASET_NAME / DATASET_NAME):
+        if all((candidate / f"Session{number}").is_dir() for number in range(1, 6)):
+            return candidate
+    raise ValueError(f"Expected IEMOCAP Session1–Session5 under {path}")
+
+
+def load_split(root, split):
+    examples = []
+    seen = set()
+    for number in SESSIONS[split]:
+        session = root / f"Session{number}"
+        annotation_files = sorted((session / "dialog/EmoEvaluation").glob("Ses*.txt"))
+        if not annotation_files:
+            raise ValueError(f"No emotion annotations in {session}")
+        session_start = len(examples)
+        for annotation in annotation_files:
+            transcript = session / "dialog/transcriptions" / annotation.name
+            texts = {}
+            for line in transcript.read_text(encoding="utf-8-sig").splitlines():
+                if match := TRANSCRIPT.match(line):
+                    texts[match[1]] = clean_text(match[2])
+
+            # Only the consensus rows have the timestamp, utterance and label fields.
+            for line in annotation.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                match = ANNOTATION.match(line)
+                if not match or match[2] not in EMOTIONS:
+                    continue
+                utterance, emotion = match.groups()
+                if utterance in seen or utterance not in texts:
+                    raise ValueError(f"Duplicate or missing transcript for {utterance} in {transcript}")
+                audio = session / "sentences/wav" / annotation.stem / f"{utterance}.wav"
+                if not audio.is_file():
+                    raise FileNotFoundError(f"Missing utterance audio: {audio}")
+                seen.add(utterance)
+                examples.append(Utterance(utterance, EMOTIONS[emotion], texts[utterance], audio))
+        if len(examples) == session_start:
+            raise ValueError(f"No four-class utterances in {session}")
+    return examples
+
+
+def summarize(examples):
+    counts = Counter(example.label for example in examples)
+    return {
+        "utterances": len(examples),
+        "by_emotion": {label: counts[index] for index, label in enumerate(LABELS)},
+        "empty_transcript": sum(not example.text for example in examples),
+    }

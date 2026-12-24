@@ -1,0 +1,4 @@
+.venv/
+__pycache__/
+runs/
+IEMOCAP_full_release/
