@@ -8,7 +8,7 @@ from huggingface_hub.errors import LocalEntryNotFoundError
 from transformers import pipeline
 
 from audio_input import SAMPLE_RATE, load_waveform
-from iemocap_data import SESSIONS, clean_text, load_split
+from iemocap_data import clean_text
 
 
 ASR_MODEL = "openai/whisper-base"
@@ -21,7 +21,7 @@ ASR_FILES = [
 ]
 
 
-def load_whisper(device, revision=None):
+def whisper_snapshot(revision=None):
     snapshot = None
     for cache in (CACHE_DIR, None):
         try:
@@ -33,13 +33,21 @@ def load_whisper(device, revision=None):
             break
     if snapshot is None:
         snapshot = Path(snapshot_download(ASR_MODEL, cache_dir=CACHE_DIR, revision=revision, allow_patterns=ASR_FILES))
+    return snapshot
 
+
+def load_whisper(device, revision=None, *, snapshot=None):
+    if snapshot is None:
+        snapshot = whisper_snapshot(revision)
+        revision = snapshot.name
+    elif not (snapshot / "model.safetensors").is_file():
+        raise FileNotFoundError(f"Missing bundled Whisper weights at {snapshot}")
     recognizer = pipeline(
         "automatic-speech-recognition", model=str(snapshot), device=device,
         dtype=torch.float16 if device == "cuda" else torch.float32,
         chunk_length_s=25, model_kwargs={"use_safetensors": True},
     )
-    return recognizer, snapshot.name
+    return recognizer, revision or snapshot.name
 
 
 def read_transcripts(path):
@@ -68,12 +76,7 @@ def write_transcripts(path, records):
             temporary.unlink(missing_ok=True)
 
 
-def prepare_transcripts(root, output, reuse, device, batch_size):
-    examples = [item for split in SESSIONS for item in load_split(root, split)]
-    cache_transcripts(examples, output, reuse, device, batch_size)
-
-
-def cache_transcripts(examples, output, reuse, device, batch_size):
+def cache_transcripts(examples, output, reuse, device, batch_size, *, snapshot=None, revision=None):
     ids = {item.id for item in examples}
     records = read_transcripts(output) if output.exists() else {}
     if records.keys() - ids:
@@ -84,6 +87,8 @@ def cache_transcripts(examples, output, reuse, device, batch_size):
                 records.setdefault(key, row)
 
     revisions = {row["revision"] for row in records.values()}
+    if revision is not None:
+        revisions.add(revision)
     if len(revisions) > 1:
         raise ValueError("Existing Whisper transcripts were produced by different model revisions")
     pending = [item for item in examples if item.id not in records]
@@ -91,7 +96,7 @@ def cache_transcripts(examples, output, reuse, device, batch_size):
     write_transcripts(output, records)
     print(f"Whisper transcripts: {len(records)}/{len(examples)} cached", flush=True)
     if pending:
-        asr, revision = load_whisper(device, next(iter(revisions), None))
+        asr, revision = load_whisper(device, next(iter(revisions), None), snapshot=snapshot)
         for start in range(0, len(pending), batch_size):
             items = pending[start:start + batch_size]
             inputs = []

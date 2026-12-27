@@ -3,11 +3,11 @@ import json
 import math
 from pathlib import Path
 
-from iemocap_data import SESSIONS, find_dataset, load_split, summarize
+from iemocap_data import LABELS, SESSIONS, find_dataset, load_split, summarize
 
 
 PROJECT = Path(__file__).resolve().parent
-RUN = PROJECT / "runs" / "cross_attention"
+RUN = PROJECT / "runs" / "standalone"
 
 
 def positive_integer(value):
@@ -32,74 +32,39 @@ def positive_float(value):
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Four-class English speech emotion recognition")
+    parser = argparse.ArgumentParser(description="IEMOCAP four-class speech emotion recognition")
     commands = parser.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("inspect", help="Check dataset files and print split counts")
-    train = commands.add_parser("train", help="Train an audio and text emotion classifier")
+    train = commands.add_parser("train", help="Train the standalone model")
     predict = commands.add_parser("predict", help="Recognize emotion from one audio clip")
-    evaluate = commands.add_parser("evaluate-audio", help="Evaluate the speech emotion pipeline on Session5")
-    context = commands.add_parser("evaluate-context", help="Compare single-utterance and causal dialogue inference")
-    prepare = commands.add_parser("prepare-whisper", help="Cache local Whisper transcripts for all data splits")
-    plot = commands.add_parser("plot", help="Draw charts from an existing training run")
+    evaluate = commands.add_parser("evaluate-audio", help="Evaluate the model on Session 5")
+    plot = commands.add_parser("plot", help="Draw charts from a standalone run")
 
-    for command in (inspect, train, evaluate, prepare, context):
+    for command in (inspect, train, evaluate):
         command.add_argument("--dataset", type=Path, default=PROJECT, help="Path to the IEMOCAP release")
-    for command in (train, predict, evaluate, prepare, context):
+    for command in (train, predict, evaluate):
         command.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
-    evaluate.add_argument("--checkpoint", type=Path, default=RUN / "model")
-    context.add_argument("--split", choices=("validation", "test"), default="test")
-    predict.add_argument("--checkpoint", type=Path)
-    predict.add_argument("--context", action="store_true", help="Use adjusted emotion-transfer scores")
-    predict.add_argument("--previous", type=Path, nargs="+", help="Recent clips by the same speaker, oldest first")
+    for command in (predict, evaluate):
+        command.add_argument("--checkpoint", type=Path, default=RUN / "model")
 
-    train.add_argument("--recipe", choices=("baseline", "emotion-transfer", "emotion-lora", "context-transformer"),
-                       default="baseline")
-    train.add_argument("--output-dir", type=Path)
-    train.add_argument("--epochs", type=positive_integer)
-    train.add_argument("--batch-size", type=positive_integer)
-    train.add_argument("--fusion", choices=("cross_attention", "concat"),
-                       help="Fuse token and frame sequences with attention, or concatenate pooled audio and text")
-    train.add_argument("--learning-rate", type=positive_float,
-                       help="Optimizer learning rate; use 2e-5 for comparison to the original runs")
-    train.add_argument("--whisper-transcripts", type=Path,
-                       help="Whisper cache. Context training uses Whisper only, other recipes mix in official text")
-    train.add_argument("--dropout", type=dropout_probability,
-                       help="Dropout in the context transformer (0.2) or fusion classifier (0.1)")
-    train.add_argument("--text-dropout", type=dropout_probability, default=0.0,
-                       help="Probability of omitting a whole transcript during training (default: 0.0)")
-    train.add_argument("--early-stopping-patience", type=positive_integer,
-                       help="Stop after this many epochs without improvement on the recipe's validation metric")
+    train.add_argument("--recipe", choices=("standalone",), default="standalone", help=argparse.SUPPRESS)
+    train.add_argument("--output-dir", type=Path, default=RUN)
+    train.add_argument("--epochs", type=positive_integer, default=12)
+    train.add_argument("--batch-size", type=positive_integer, default=8)
+    train.add_argument("--learning-rate", type=positive_float, default=2e-4)
+    train.add_argument("--whisper-transcripts", type=Path, help="Optional compatible Whisper transcript cache")
+    train.add_argument("--dropout", type=dropout_probability, default=0.2)
+    train.add_argument("--early-stopping-patience", type=positive_integer, default=3)
+
     predict.add_argument("audio", type=Path, help="One English utterance in WAV or FLAC format")
-    prepare.add_argument("--output", type=Path, default=PROJECT / "runs" / "whisper_transcripts.jsonl")
-    prepare.add_argument("--reuse", type=Path, help="Import a compatible existing transcript cache")
-    prepare.add_argument("--batch-size", type=positive_integer, default=16)
+    predict.add_argument("--previous", type=Path, nargs="+", default=(),
+                         help="Same-speaker clips ending in the last 25 seconds, oldest first")
+    predict.add_argument("--older", type=Path, nargs="+", default=(),
+                         help="Same-speaker clips ending 25 to 60 seconds ago, oldest first")
+    predict.add_argument("--partner", type=Path, nargs="+", default=(),
+                         help="Partner clips ending in the last 60 seconds, oldest first")
     plot.add_argument("--run-dir", type=Path, default=RUN)
-    args = parser.parse_args()
-    if args.command == "predict":
-        if args.previous:
-            args.context = True
-        if args.checkpoint is None:
-            args.checkpoint = PROJECT / "runs/emotion-transfer/model" if args.context else RUN / "model"
-    if args.command == "train":
-        defaults = dict(output_dir=RUN, epochs=4, fusion="cross_attention", learning_rate=2e-1,
-                        batch_size=8, dropout=0.1)
-        if args.recipe in ("emotion-transfer", "emotion-lora", "context-transformer"):
-            defaults.update(output_dir=PROJECT / "runs" / args.recipe, epochs=12, fusion="concat",
-                            learning_rate=3e-4, early_stopping_patience=3,
-                            whisper_transcripts=PROJECT / "runs/whisper_transcripts.jsonl")
-        if args.recipe in ("emotion-lora", "context-transformer"):
-            if args.fusion not in (None, "concat"):
-                parser.error(f"{args.recipe} uses the existing concat checkpoint and requires --fusion concat")
-        if args.recipe == "emotion-lora":
-            defaults.update(epochs=8, learning_rate=1e-4)
-        if args.recipe == "context-transformer":
-            if args.text_dropout:
-                parser.error("context-transformer uses frozen utterance features and requires --text-dropout 0")
-            defaults.update(epochs=16, batch_size=32, dropout=0.2, early_stopping_patience=5)
-        for key, value in defaults.items():
-            if getattr(args, key) is None:
-                setattr(args, key, value)
-    return parser, args
+    return parser, parser.parse_args()
 
 
 def main():
@@ -113,7 +78,6 @@ def main():
 
         if args.command != "predict":
             root = find_dataset(args.dataset)
-
         if args.command == "inspect":
             report = {
                 split: {"sessions": sessions, **summarize(load_split(root, split))}
@@ -122,22 +86,31 @@ def main():
             print(json.dumps({"dataset": str(root), "splits": report}, indent=2))
             return
 
-        import emotion_model
+        from emotion_model import select_device, write_report
+        from standalone import StandaloneRecognizer, evaluate_standalone, train_standalone
 
-        if args.command == "evaluate-context":
-            from dialogue_context import evaluate_context
-
-            evaluate_context(root, args.split, emotion_model.select_device(args.device))
-        elif args.command == "prepare-whisper":
-            from whisper_transcripts import prepare_transcripts
-
-            prepare_transcripts(root, args.output, args.reuse, emotion_model.select_device(args.device), args.batch_size)
-        elif args.command == "train":
-            emotion_model.train(args, root)
-        elif args.command == "predict":
-            emotion_model.predict(args)
+        device = select_device(args.device)
+        if args.command == "train":
+            output = args.output_dir
+            # Allow retries while the run only contains its transcript cache.
+            if output.exists() and (not output.is_dir() or set(output.iterdir()) - {output / "transcripts"}):
+                raise ValueError(f"Training output already exists. Choose a new --output-dir: {output}")
+            train_standalone(args, root, device)
+        elif args.command == "evaluate-audio":
+            _, report = evaluate_standalone(root, args.checkpoint, device)
+            write_report(args.checkpoint.parent / "audio_metrics.json", report)
         else:
-            emotion_model.evaluate_audio(args, root)
+            if not args.audio.is_file():
+                raise FileNotFoundError(f"Audio file not found: {args.audio}")
+            recognizer = StandaloneRecognizer(args.checkpoint, device)
+            transcript, probabilities = recognizer.recognize(
+                args.audio, previous=args.previous, older=args.older, partner=args.partner,
+            )
+            result = {"transcript": transcript, "emotion": None, "scores": {}}
+            if probabilities is not None:
+                scores = dict(zip(LABELS, probabilities, strict=True))
+                result.update(emotion=max(scores, key=scores.__getitem__), scores=scores)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
     except ModuleNotFoundError as exc:
         parser.exit(1, f"Missing dependency: {exc.name}. See README.md for installation.\n")
     except (OSError, ValueError) as exc:
