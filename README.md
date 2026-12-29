@@ -52,3 +52,17 @@ uv pip install --python .\.venv\Scripts\python.exe -r requirements.txt
 ```
 
 將 `example.wav` 換成自己的錄音。單句推論可選填 `--previous`（同一人最近 25 秒）、`--older`（同一人 25 至 60 秒前）和 `--partner`（另一人最近 60 秒），每組都按錄音結束時間由早到晚傳入。整批評估會自行讀取時間戳。
+
+## 同時學習四類情緒與三項情緒評分（standalone-vad）
+
+從公開預訓練權重開始，程式會自行建立 Whisper 逐字稿，並將本次模型和結果存到 `runs/standalone-vad/`。
+
+```powershell
+.\.venv\Scripts\python.exe ser.py train --device cuda --recipe standalone-vad
+```
+
+Session 1–3 有 3,259 句用於四類分類，另有 2,507 句可用於預測情緒評分。程式從 `EmoEvaluation` 的共識列讀取正負向（Valence）、激動程度（Activation）和支配感（Dominance），讓模型從單句的語音與文字特徵預測這三項分數。`fru`、`xxx` 等四類以外的錄音只提供評分監督，也可依原本的時間與說話者條件作為前文。
+
+訓練時固定 DistilBERT 的詞嵌入和前四層，微調最後兩層，並共同訓練融合層、對話 Transformer、聲學特徵投影層、四類分類器和評分預測層。訓練目標為四類交叉熵加上 0.3 倍的三項評分 Smooth L1 損失。`trainer_state.json` 的 `loss` 記錄總損失，`train_ce` 記錄四類訓練交叉熵。`loss.png` 同時畫出訓練和驗證的四類交叉熵。
+
+只有訓練使用人工評分。程式依 Session 4 的四類驗證 Accuracy 選最佳輪次，再用 Session 5 測試。單句推論和整批評估時指定 `--checkpoint runs/standalone-vad/model`。重畫圖表時使用 `ser.py plot --run-dir runs/standalone-vad`。

@@ -47,8 +47,9 @@ def parse_args():
     for command in (predict, evaluate):
         command.add_argument("--checkpoint", type=Path, default=RUN / "model")
 
-    train.add_argument("--recipe", choices=("standalone",), default="standalone", help=argparse.SUPPRESS)
-    train.add_argument("--output-dir", type=Path, default=RUN)
+    train.add_argument("--recipe", choices=("standalone", "standalone-vad"), default="standalone",
+                       help="standalone-vad adds valence, activation and dominance supervision during training")
+    train.add_argument("--output-dir", type=Path, help="Defaults to runs/<recipe>")
     train.add_argument("--epochs", type=positive_integer, default=12)
     train.add_argument("--batch-size", type=positive_integer, default=8)
     train.add_argument("--learning-rate", type=positive_float, default=2e-4)
@@ -64,7 +65,10 @@ def parse_args():
     predict.add_argument("--partner", type=Path, nargs="+", default=(),
                          help="Partner clips ending in the last 60 seconds, oldest first")
     plot.add_argument("--run-dir", type=Path, default=RUN)
-    return parser, parser.parse_args()
+    args = parser.parse_args()
+    if args.command == "train" and args.output_dir is None:
+        args.output_dir = PROJECT / "runs" / args.recipe
+    return parser, args
 
 
 def main():

@@ -54,9 +54,10 @@ def save_confusion_matrix(path, report):
 
 
 def save_training_plots(run_dir, history, report):
+    training_loss = "train_ce" if report.get("recipe") == "standalone-vad" else "loss"
     points = {
         key: [(row["epoch"], row[key]) for row in history if "epoch" in row and key in row]
-        for key in ("eval_accuracy", "loss", "eval_loss")
+        for key in ("eval_accuracy", training_loss, "eval_loss")
     }
     missing = [key for key, values in points.items() if not values]
     if missing:
@@ -65,7 +66,7 @@ def save_training_plots(run_dir, history, report):
     save_curve(run_dir / "accuracy.png", "Validation accuracy", "Accuracy",
                [("Validation", points["eval_accuracy"], "#245b9e")], percent=True)
     save_curve(run_dir / "loss.png", "Training and validation loss", "Cross-entropy loss", [
-        ("Training", points["loss"], "#245b9e"),
+        ("Training", points[training_loss], "#245b9e"),
         ("Validation", points["eval_loss"], "#a34b20"),
     ])
     save_confusion_matrix(run_dir / "confusion_matrix.png", report)

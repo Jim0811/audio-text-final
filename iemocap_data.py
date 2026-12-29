@@ -1,5 +1,6 @@
 from collections import Counter
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import re
 
@@ -61,6 +62,28 @@ def find_dataset(path):
         if all((candidate / f"Session{number}").is_dir() for number in range(1, 6)):
             return candidate
     raise ValueError(f"Expected IEMOCAP Session1–Session5 under {path}")
+
+
+def load_training_vad(root):
+    """Read the consensus valence, activation and dominance ratings for training only."""
+    ratings = {}
+    for number in SESSIONS["train"]:
+        folder = root / f"Session{number}" / "dialog/EmoEvaluation"
+        for path in sorted(folder.glob("Ses*.txt")):
+            for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                match = ANNOTATION.match(line)
+                if not match:
+                    continue
+                key = match[1]
+                values, closing, _ = line[match.end():].partition("]")
+                try:
+                    scores = tuple(float(field) for field in values.split(","))
+                except ValueError as exc:
+                    raise ValueError(f"Invalid VAD ratings for {key} in {path}") from exc
+                if not closing or len(scores) != 3 or not all(map(math.isfinite, scores)) or key in ratings:
+                    raise ValueError(f"Missing, invalid or duplicate VAD ratings for {key} in {path}")
+                ratings[key] = scores
+    return ratings
 
 
 def load_split(root, split):

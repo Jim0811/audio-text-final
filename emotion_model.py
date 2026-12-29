@@ -7,6 +7,7 @@ import torch
 from sklearn.metrics import (
     accuracy_score, classification_report, confusion_matrix, f1_score, recall_score,
 )
+from transformers import EarlyStoppingCallback, Trainer, TrainingArguments
 
 from iemocap_data import LABELS, SESSIONS
 
@@ -61,10 +62,35 @@ def write_report(path, report):
     print(f"Saved report to {path}", file=sys.stderr)
 
 
-def create_trainer(args, device, model, training, validation, *, tokenizer, collator, optimizer):
-    from transformers import EarlyStoppingCallback, Trainer, TrainingArguments
+class VADTrainer(Trainer):
+    """Log four-class cross-entropy separately from the joint training objective."""
 
-    return Trainer(
+    classification_totals = None
+
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        loss, outputs = super().compute_loss(
+            model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch,
+        )
+        if model.training:
+            labels = inputs["labels"]
+            ce = torch.nn.functional.cross_entropy(outputs.logits.detach().float(), labels, reduction="sum")
+            if self.classification_totals is None:
+                self.classification_totals = ce.new_zeros(2)
+            self.classification_totals[0] += ce
+            self.classification_totals[1] += labels.numel()
+        return (loss, outputs) if return_outputs else loss
+
+    def log(self, logs, start_time=None):
+        if "loss" in logs and self.classification_totals is not None:
+            total, count = self.accelerator.reduce(self.classification_totals, reduction="sum")
+            logs["train_ce"] = (total / count).item()
+            self.classification_totals = None
+        super().log(logs, start_time)
+
+
+def create_trainer(args, device, model, training, validation, *, tokenizer, collator, optimizer):
+    trainer_class = VADTrainer if model.config.vad_weight else Trainer
+    return trainer_class(
         model=model,
         args=TrainingArguments(
             output_dir=str(args.output_dir / "checkpoints"),
