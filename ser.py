@@ -7,7 +7,7 @@ from iemocap_data import LABELS, SESSIONS, find_dataset, load_split, summarize
 
 
 PROJECT = Path(__file__).resolve().parent
-RUN = PROJECT / "runs" / "standalone"
+RUN = PROJECT / "runs" / "standalone-ema"
 
 
 def positive_integer(value):
@@ -32,13 +32,13 @@ def positive_float(value):
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="IEMOCAP four-class speech emotion recognition")
+    parser = argparse.ArgumentParser(description="IEMOCAP four-class speech emotion recognition with EMA")
     commands = parser.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("inspect", help="Check dataset files and print split counts")
-    train = commands.add_parser("train", help="Train the standalone model")
+    train = commands.add_parser("train", help="Train an independent EMA model")
     predict = commands.add_parser("predict", help="Recognize emotion from one audio clip")
     evaluate = commands.add_parser("evaluate-audio", help="Evaluate the model on Session 5")
-    plot = commands.add_parser("plot", help="Draw charts from a standalone run")
+    plot = commands.add_parser("plot", help="Draw charts from an EMA run")
 
     for command in (inspect, train, evaluate):
         command.add_argument("--dataset", type=Path, default=PROJECT, help="Path to the IEMOCAP release")
@@ -47,9 +47,9 @@ def parse_args():
     for command in (predict, evaluate):
         command.add_argument("--checkpoint", type=Path, default=RUN / "model")
 
-    train.add_argument("--recipe", choices=("standalone", "standalone-vad"), default="standalone",
-                       help="standalone-vad adds valence, activation and dominance supervision during training")
-    train.add_argument("--output-dir", type=Path, help="Defaults to runs/<recipe>")
+    # Retain the original EMA command line for existing scripts.
+    train.add_argument("--recipe", choices=(RUN.name,), default=RUN.name, help=argparse.SUPPRESS)
+    train.add_argument("--output-dir", type=Path, default=RUN, help="Defaults to runs/standalone-ema")
     train.add_argument("--epochs", type=positive_integer, default=12)
     train.add_argument("--batch-size", type=positive_integer, default=8)
     train.add_argument("--learning-rate", type=positive_float, default=2e-4)
@@ -65,10 +65,7 @@ def parse_args():
     predict.add_argument("--partner", type=Path, nargs="+", default=(),
                          help="Partner clips ending in the last 60 seconds, oldest first")
     plot.add_argument("--run-dir", type=Path, default=RUN)
-    args = parser.parse_args()
-    if args.command == "train" and args.output_dir is None:
-        args.output_dir = PROJECT / "runs" / args.recipe
-    return parser, args
+    return parser, parser.parse_args()
 
 
 def main():

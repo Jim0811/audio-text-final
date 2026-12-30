@@ -8,11 +8,13 @@ from matplotlib import pyplot as plt
 from matplotlib.ticker import MaxNLocator, PercentFormatter
 
 
-def save_curve(path, title, ylabel, series, *, percent=False):
+def save_curve(path, title, ylabel, series, *, percent=False, selected_epoch=None):
     fig, ax = plt.subplots(figsize=(7.2, 4.4), layout="constrained")
     for label, points, color in series:
         epochs, values = zip(*points)
         ax.plot(epochs, values, marker="o", linewidth=2, color=color, label=label)
+    if selected_epoch is not None:
+        ax.axvline(selected_epoch, color="#596676", linestyle=":", label=f"Selected epoch {selected_epoch:g}")
     ax.set(title=title, xlabel="Epoch", ylabel=ylabel)
     ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     ax.grid(axis="y", alpha=0.25)
@@ -54,21 +56,22 @@ def save_confusion_matrix(path, report):
 
 
 def save_training_plots(run_dir, history, report):
-    training_loss = "train_ce" if report.get("recipe") == "standalone-vad" else "loss"
     points = {
         key: [(row["epoch"], row[key]) for row in history if "epoch" in row and key in row]
-        for key in ("eval_accuracy", training_loss, "eval_loss")
+        for key in ("clean_train_accuracy", "eval_accuracy", "clean_train_ce", "eval_loss")
     }
     missing = [key for key, values in points.items() if not values]
     if missing:
-        raise ValueError(f"Training history is missing: {', '.join(missing)}")
+        raise ValueError(f"EMA training history is missing: {', '.join(missing)}")
 
-    save_curve(run_dir / "accuracy.png", "Validation accuracy", "Accuracy",
-               [("Validation", points["eval_accuracy"], "#245b9e")], percent=True)
+    save_curve(run_dir / "accuracy.png", "Training and validation accuracy", "Accuracy", [
+        ("Training (eval mode)", points["clean_train_accuracy"], "#245b9e"),
+        ("Validation", points["eval_accuracy"], "#a34b20"),
+    ], percent=True, selected_epoch=report["selected_epoch"])
     save_curve(run_dir / "loss.png", "Training and validation loss", "Cross-entropy loss", [
-        ("Training", points[training_loss], "#245b9e"),
+        ("Training (eval mode)", points["clean_train_ce"], "#245b9e"),
         ("Validation", points["eval_loss"], "#a34b20"),
-    ])
+    ], selected_epoch=report["selected_epoch"])
     save_confusion_matrix(run_dir / "confusion_matrix.png", report)
     print(f"Saved accuracy.png, loss.png and confusion_matrix.png to {run_dir}")
 

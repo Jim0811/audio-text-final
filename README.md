@@ -1,68 +1,179 @@
-# IEMOCAP 四類語音情緒辨識
+# IEMOCAP 語音情緒辨識｜Standalone EMA
 
-Standalone 模型以英文單句錄音為輸入。Whisper 轉寫後由 DistilBERT 提取文字特徵，與 Wav2Vec2 語音特徵一起送入對話 Transformer。模型結合同一位說話者的前文、音量和句長，預測 `angry`、`happy`、`sad` 或 `normal`。
+輸入一段英文單句錄音，模型會結合說話內容、語氣和已結束的對話前文，輸出 `angry`、`happy`、`sad`、`normal` 四類機率。每次訓練都從公開預訓練編碼器開始，新的分類層與注意力層重新初始化。EMA（Exponential Moving Average，指數移動平均）只累積**這次訓練**更新過的參數。
 
-## 資料與切分
+本次模型在 Session 5 的 **1,241 句中答對 1,010 句**。評估使用 Whisper 轉寫和雙方前文，單獨輸入一段錄音時可以省略前文。
 
-程式會找到工作區中雙層 `IEMOCAP_full_release` 目錄，也可以用 `--dataset` 指定含有 `Session1`–`Session5` 的路徑。採用每段錄音的共識標籤，`ang` 對應 `angry`、`hap` 和 `exc` 合併為 `happy`、`sad` 對應 `sad`、`neu` 對應 `normal`，其餘標籤略過。標籤合併方式參考 [IEMOCAP 四類評估研究](https://sail.usc.edu/publications/files/Antoniou-ICASSP2023.pdf#page=2)。
+| 測試 Accuracy | Macro-F1 | UAR（各類 Recall 平均） | 交叉熵 Loss | 選用輪次 |
+| ---: | ---: | ---: | ---: | ---: |
+| **81.39%** | **82.33%** | 82.55% | 0.5296 | 第 6 輪 |
 
-| 用途 | Session | `angry` | `happy` | `sad` | `normal` | 總數 |
+## EMA 訓練流程圖
+
+![從 IEMOCAP 單句錄音、語音文字融合與三項訓練任務，到 EMA 權重更新、Session 4 選模和 Session 5 測試](docs/ema-training.png)
+
+<details>
+<summary>展開可編輯的 Mermaid 流程圖</summary>
+
+```mermaid
+flowchart TD
+    WAV["Session 1–3 單句錄音與時間戳"]
+    WAV --> ASR["Whisper Base<br/>英文逐字稿"]
+    ASR --> TEXT["DistilBERT<br/>微調最後 2 層"]
+    WAV --> AUDIO["Wav2Vec2 · 固定權重<br/>全句平均、標準差與 6 段特徵"]
+    AUDIO --> ATTN["句內時間注意力"]
+    TEXT --> FUSE["語音與文字融合<br/>每句 128 維"]
+    ATTN --> FUSE
+    FUSE --> DIALOG["對話 Transformer<br/>當句、同一人前文、對方前文"]
+    DIALOG --> CLS["加入音量與句長特徵<br/>四類分類 · 3,259 句"]
+    FUSE --> VAD["VAD 評分預測<br/>5,766 句"]
+    FUSE --> VOTE["10 類投票分布預測<br/>5,766 句"]
+    CLS --> LOSS["合併三項損失"]
+    VAD --> LOSS
+    VOTE --> LOSS
+    LOSS --> OPT["反向傳播與 AdamW<br/>更新可訓練參數"]
+    OPT --> EMA["每步更新 EMA<br/>保留 99% 前次平均，加入 1% 新權重"]
+    EMA -->|每輪結束| VAL["切換到 EMA 權重並關閉 Dropout<br/>重測訓練集，驗證 Session 4"]
+    VAL --> STOP{"達到早停條件<br/>或完成 12 輪？"}
+    STOP -->|否| NEXT["切回訓練權重，進入下一輪"]
+    NEXT --> FUSE
+    STOP -->|是| BEST["依 Session 4 的 Accuracy 與 Loss<br/>選出並匯出 EMA 模型"]
+    BEST --> TEST["Session 5 最終測試<br/>輸出指標、曲線和混淆矩陣"]
+
+    classDef source fill:#e8f2ff,stroke:#3c70a0,color:#163450
+    classDef average fill:#dcf6ec,stroke:#198162,color:#0c4738
+    classDef objective fill:#fff2d9,stroke:#bc842b,color:#57350b
+    class WAV,ASR,TEXT,AUDIO,ATTN source
+    class CLS,VAD,VOTE,LOSS objective
+    class EMA,VAL,BEST,TEST average
+```
+
+</details>
+
+### 模型怎麼讀取對話
+
+1. **切分單句**　從 `Session*/sentences/wav/` 讀取單句錄音，轉成 16 kHz 單聲道。官方逐字稿檔提供句子 ID、說話者與時間戳，文字編碼器的輸入來自 Whisper。每個句子各自得到一個預測。
+2. **提取特徵**　[Whisper Base](https://huggingface.co/openai/whisper-base) 產生文字，由 [DistilBERT](https://huggingface.co/distilbert/distilbert-base-uncased) 編碼。[Wav2Vec2 MSP-Podcast](https://huggingface.co/audeering/wav2vec2-large-robust-12-ft-emotion-msp-dim) 保留全句統計量和 6 段有序特徵。注意力層以全句平均為查詢，學習各段的重要性。語音編碼器採 CC BY-NC-SA 4.0 授權。
+3. **組合前文**　只讀取同一段對話中，在當句開始前 60 秒內已結束的錄音。最多取同一人 8 句，另標記最近 25 秒內的 3 句。對方最近 3 句送入對話 Transformer，最近 8 句用來估算音量差。模型不讀取前文的情緒標籤。
+4. **預測情緒**　用當句的對話表徵，加上音量、與對方的音量差及句長，預測四類機率。人工評分與投票只在訓練時用於計算輔助損失。
+
+## 資料切分與標籤
+
+每個 Session 使用不同的說話者組合。程式按 Session 分組，從 `dialog/EmoEvaluation/` 的共識列讀取分類標籤。
+
+| 用途 | Session | angry · ang | happy · hap + exc | sad · sad | normal · neu | 合計 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | 訓練 | 1–3 | 606 | 891 | 696 | 1,066 | 3,259 |
-| 驗證 | 4 | 327 | 303 | 143 | 258 | 1,031 |
-| 測試 | 5 | 170 | 442 | 245 | 384 | 1,241 |
+| 驗證與選模 | 4 | 327 | 303 | 143 | 258 | 1,031 |
+| 最終測試 | 5 | 170 | 442 | 245 | 384 | 1,241 |
 
-## 安裝與檢查
+訓練集另有 2,507 句，例如 `fru` 和 `xxx`。這些句子不計入四類分類損失，但可以提供輔助標註，也可以作為已結束的前文。合計 5,766 句用於兩項輔助任務。
 
-在 PowerShell 執行下列命令。使用已安裝的 `uv` 建立 Python 3.12 環境，RTX 5060 Ti 使用 CUDA 12.8 版 PyTorch。[PyTorch Blackwell 支援](https://pytorch.org/blog/pytorch-2-7/)
+- **VAD** 預測正負向（Valence）、激動程度（Activation）和支配感（Dominance）。三項分數各減 3 後，用 Smooth L1 計算誤差。
+- **投票分布** 從 `C-` 標註列讀取 10 種原始情緒。每位標註者一票，複選時均分，空白票略過。此任務保留 Happiness 與 Excited 的區別。
+
+## 每輪如何訓練與選模
+
+```text
+總損失 = 四類交叉熵 + 0.3 × VAD 損失 + 0.2 × 投票分布交叉熵
+EMA 權重 = 0.99 × 上一步 EMA 權重 + 0.01 × 這一步更新後的訓練權重
+```
+
+第一次有效更新後，直接複製可訓練參數作為 EMA 初值。後續每次 AdamW 更新才使用上式。原始訓練權重繼續學習，EMA 權重用於每輪驗證、保存檢查點及最終推論。
+
+| 項目 | 預設設定 |
+| --- | --- |
+| 編碼器 | 固定 Whisper、Wav2Vec2、DistilBERT 詞嵌入和前 4 層 |
+| 融合與對話 | 隱藏維度 128，4 個注意力頭，文字上限 128 tokens |
+| AdamW | 新增層學習率 `2e-4`，文字層 `1e-5`，權重衰減 0.01 |
+| 學習率排程 | 前 5% 的預定步數線性暖身，之後線性下降 |
+| 正則化 | Dropout 0.20，前文遮蔽率 0.15，分類標籤平滑 0.04 |
+| 訓練 | 每批 8 句，最多 12 輪，隨機種子 42 |
+
+Session 4 的 Accuracy 連續 3 輪沒有創新高就停止。從距最高驗證 Accuracy **不超過 0.2 個百分點**的輪次中，選擇驗證交叉熵最低者。若損失相同，先選準確率較高者，再選較早的輪次。選模完成後，程式重新載入匯出的模型，最後才評估 Session 5。
+
+## 本次執行成果
+
+本次在第 9 輪停止，選用第 6 輪的 `checkpoint-2448`。下表的訓練與驗證成績都使用同一份 EMA 權重，關閉 Dropout 和前文遮蔽，交叉熵不含標籤平滑與輔助損失。
+
+| 第 6 輪 | Accuracy | Loss |
+| --- | ---: | ---: |
+| 訓練集重測 | 95.86% | 0.1440 |
+| Session 4 驗證 | 83.41% | 0.4608 |
+| Session 5 測試 | 81.39% | 0.5296 |
+
+訓練與驗證準確率相差 12.44 個百分點。到第 9 輪訓練重測準確率上升至 98.04%，驗證準確率回落至 83.03%，後段仍有過擬合跡象。
+
+### Session 5 混淆矩陣
+
+列為真實類別，欄為模型預測。最常見的錯誤是將 85 句 `happy` 判成 `normal`。
+
+| 真實類別 ＼ 預測類別 | angry | happy | sad | normal |
+| --- | ---: | ---: | ---: | ---: |
+| angry | **154** | 0 | 2 | 14 |
+| happy | 7 | **342** | 8 | 85 |
+| sad | 5 | 10 | **192** | 38 |
+| normal | 16 | 23 | 23 | **322** |
+
+## 執行方式
+
+以下命令在專案根目錄用 PowerShell 執行。已有 `.venv` 的電腦可以直接跳到資料檢查。
+
+### 1. 建立環境
+
+本次環境使用 Python 3.12、PyTorch 2.9.1 + CUDA 12.8 和 Transformers 4.57.6。
 
 ```powershell
-cd D:\code\IEMOCAP
 uv venv --python 3.12
 uv pip install --python .\.venv\Scripts\python.exe torch==2.9.1 --index-url https://download.pytorch.org/whl/cu128
 uv pip install --python .\.venv\Scripts\python.exe -r requirements.txt
-.\.venv\Scripts\python.exe -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+```
+
+### 2. 檢查資料
+
+將已取得的 IEMOCAP 放在專案根目錄下的 `IEMOCAP_full_release/`，可保留解壓後的雙層同名資料夾。若放在其他位置，可在 `inspect`、`train` 或 `evaluate-audio` 後加上 `--dataset` 指向含 `Session1` 至 `Session5` 的目錄。
+
+```powershell
 .\.venv\Scripts\python.exe ser.py inspect
 ```
 
-最後兩條命令分別確認 CUDA 是否可用與資料是否齊全。`inspect` 只需 Python，也可以在安裝前直接執行 `python ser.py inspect`。
+### 3. 使用已匯出的模型
 
-## 獨立訓練與推論（standalone）
-
-有完整 IEMOCAP 資料集與上述 Python 環境即可執行。第一次使用時程式會從本機快取或 Hugging Face 取得公開的 Whisper Base、DistilBERT 和 [MSP-Podcast 語音情緒編碼器](https://huggingface.co/audeering/wav2vec2-large-robust-12-ft-emotion-msp-dim) 權重。語音編碼器採 CC BY-NC-SA 4.0 授權。整個流程可以從空的 `runs/` 目錄開始。
+預設讀取 `runs/standalone-ema/model/`。單句推論可使用自己的 WAV 或 FLAC 檔案。下列第一條命令使用資料集中的一段單句錄音。
 
 ```powershell
-.\.venv\Scripts\python.exe ser.py train --device cuda
-```
-
-已有訓練結果時，可加上 `--output-dir runs/standalone-2` 開新實驗。
-
-程式自動用 Whisper 轉寫單句錄音，逐字稿保存在 `runs/standalone/transcripts/`。首次轉寫若在建立訓練 checkpoint 前中斷，可用相同命令接續。語音編碼器固定權重，每段錄音只提取一次語音向量。每輪共同訓練 DistilBERT、語音和文字的融合層、對話 Transformer、音量與句長投影層及一個四類分類器。
-
-模型使用當句和同一位說話者前 60 秒內已結束的最近 8 句，另標記其中前 25 秒內最近 3 句。聲學特徵包含當句音量、句長，以及相對於對方前 60 秒內最多 8 句的音量差。每筆只用當句的共識標籤計算交叉熵。
-
-預設 batch size 8，新增層的學習率為 `2e-4`，文字編碼器使用其十分之一。Session 1–3 最多訓練 12 輪，Session 4 驗證 Accuracy 連續 3 輪沒有提高就停止。程式匯出驗證 Accuracy 最高的模型，再從匯出的資料夾載入模型，評估 Session 5。`runs/standalone/` 會保存 `metrics.json`、`accuracy.png`、`loss.png` 和 `confusion_matrix.png`。
-
-在有本專案程式碼和 Python 環境的電腦上，複製整個 `runs/standalone/model/` 即可離線推論，包含其中的 tokenizer 與 `whisper/` 子目錄。以下命令可測試單句、重跑整批評估或重畫圖表。
-
-```powershell
-.\.venv\Scripts\python.exe ser.py predict .\example.wav --device cuda --checkpoint runs/standalone/model
-.\.venv\Scripts\python.exe ser.py evaluate-audio --device cuda --checkpoint runs/standalone/model
+.\.venv\Scripts\python.exe ser.py predict .\IEMOCAP_full_release\IEMOCAP_full_release\Session1\sentences\wav\Ses01F_impro01\Ses01F_impro01_F003.wav --device cuda
+.\.venv\Scripts\python.exe ser.py evaluate-audio --device cuda
 .\.venv\Scripts\python.exe ser.py plot
 ```
 
-將 `example.wav` 換成自己的錄音。單句推論可選填 `--previous`（同一人最近 25 秒）、`--older`（同一人 25 至 60 秒前）和 `--partner`（另一人最近 60 秒），每組都按錄音結束時間由早到晚傳入。整批評估會自行讀取時間戳。
+- `predict` 可選填 `--previous`（同一人最近 25 秒）、`--older`（同一人 25 至 60 秒前）和 `--partner`（對方最近 60 秒），每組按結束時間由早到晚提供檔案。無聲輸入回傳空的情緒結果。
+- `evaluate-audio` 重測 Session 5，另存 `audio_metrics.json`。`plot` 依完整訓練紀錄與 `metrics.json` 重畫三張圖。
+- 其他執行目錄可用 `--checkpoint <執行目錄>/model` 指定模型，重畫時用 `--run-dir <執行目錄>`。沒有 CUDA 時可改用 `--device cpu`。
 
-## 同時學習四類情緒與三項情緒評分（standalone-vad）
+### 4. 獨立重新訓練
 
-從公開預訓練權重開始，程式會自行建立 Whisper 逐字稿，並將本次模型和結果存到 `runs/standalone-vad/`。
+現有的 `runs/standalone-ema/` 已保存本次成果。下列命令使用新目錄，避免覆蓋現有模型。
 
 ```powershell
-.\.venv\Scripts\python.exe ser.py train --device cuda --recipe standalone-vad
+.\.venv\Scripts\python.exe ser.py train --device cuda --output-dir runs/standalone-ema-2
 ```
 
-Session 1–3 有 3,259 句用於四類分類，另有 2,507 句可用於預測情緒評分。程式從 `EmoEvaluation` 的共識列讀取正負向（Valence）、激動程度（Activation）和支配感（Dominance），讓模型從單句的語音與文字特徵預測這三項分數。`fru`、`xxx` 等四類以外的錄音只提供評分監督，也可依原本的時間與說話者條件作為前文。
+全新專案可省略 `--output-dir`，預設使用 `runs/standalone-ema/`。首次執行會從本機快取或 Hugging Face 取得指定版本的公開權重。若只完成部分轉寫且尚未建立檢查點，可以重新執行相同命令。檢查點保存 EMA 推論權重與訓練紀錄，未包含可接續訓練的優化器狀態。
 
-訓練時固定 DistilBERT 的詞嵌入和前四層，微調最後兩層，並共同訓練融合層、對話 Transformer、聲學特徵投影層、四類分類器和評分預測層。訓練目標為四類交叉熵加上 0.3 倍的三項評分 Smooth L1 損失。`trainer_state.json` 的 `loss` 記錄總損失，`train_ce` 記錄四類訓練交叉熵。`loss.png` 同時畫出訓練和驗證的四類交叉熵。
+## 檔案位置
 
-只有訓練使用人工評分。程式依 Session 4 的四類驗證 Accuracy 選最佳輪次，再用 Session 5 測試。單句推論和整批評估時指定 `--checkpoint runs/standalone-vad/model`。重畫圖表時使用 `ser.py plot --run-dir runs/standalone-vad`。
+| 路徑 | 用途 |
+| --- | --- |
+| `ser.py` | 命令列入口 |
+| `iemocap_data.py`、`audio_input.py` | 讀取單句、共識標籤、VAD、投票與音訊 |
+| `dialogue_context.py`、`whisper_transcripts.py` | 時間窗口、前文篩選與 Whisper 轉寫 |
+| `standalone.py`、`emotion_model.py` | 多模態模型、聯合損失、EMA、選模與評估 |
+| `training_plots.py` | 繪製準確率、損失曲線與混淆矩陣 |
+| `runs/standalone-ema/model/` | 選中的模型、tokenizer 和 `whisper/`，離線推論須保留整個目錄 |
+| `runs/standalone-ema/checkpoints/` | 各保留輪次的權重及 `trainer_state.json` |
+| `runs/standalone-ema/transcripts/` | 訓練、驗證與測試的 Whisper 逐字稿 |
+| `runs/standalone-ema/metrics.json` | 評估分數、選模紀錄和超參數 |
+| `runs/standalone-ema/` 內的三張圖 | `accuracy.png`、`loss.png`、`confusion_matrix.png` |
+
+資料集、虛擬環境和 `runs/` 都由 `.gitignore` 排除。只取得原始碼時，需自行準備資料集並訓練，或另外取得完整的 `model/` 目錄。

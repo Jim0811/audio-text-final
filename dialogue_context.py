@@ -10,6 +10,16 @@ HISTORY_SECONDS = 25
 HISTORY_TURNS = 3
 LONG_HISTORY_SECONDS = 60
 LONG_HISTORY_TURNS = 8
+PARTNER_POSITION = 1 + HISTORY_TURNS + LONG_HISTORY_TURNS
+
+
+def dialogue_positions(same_count, recent, partner_count):
+    """Position zero is the target. Partner turns have a separate range of positions."""
+    positions = [0]
+    for rank in range(1, same_count + 1):
+        positions.append(rank if rank <= recent else HISTORY_TURNS + rank)
+    positions.extend(range(PARTNER_POSITION, PARTNER_POSITION + partner_count))
+    return positions
 
 
 def previous_turns(clips, *, seconds=HISTORY_SECONDS, limit=HISTORY_TURNS, partner=False):
@@ -40,8 +50,7 @@ def prosody_features(measurement, partner_levels):
     ).clamp(-2, 2)
 
 
-def dialogue_prosody(clips, measurements):
-    partners = previous_turns(clips, seconds=LONG_HISTORY_SECONDS, limit=LONG_HISTORY_TURNS, partner=True)
+def dialogue_prosody(partners, measurements):
     return {
         key: prosody_features(measurements[key], [measurements[other][0] for other in previous])
         for key, previous in partners.items()

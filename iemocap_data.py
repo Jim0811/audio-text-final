@@ -1,4 +1,4 @@
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 import math
 from pathlib import Path
@@ -7,6 +7,10 @@ import re
 
 LABELS = ("angry", "happy", "sad", "normal")
 EMOTIONS = {"ang": 0, "hap": 1, "exc": 1, "sad": 2, "neu": 3}
+VOTE_CATEGORIES = (
+    "Anger", "Happiness", "Excited", "Sadness", "Neutral",
+    "Frustration", "Surprise", "Fear", "Disgust", "Other",
+)
 SESSIONS = {"train": (1, 2, 3), "validation": (4,), "test": (5,)}
 DATASET_NAME = "IEMOCAP_full_release"
 ANNOTATION = re.compile(r"^\[[^\]]+\]\s+(\S+)\s+(\w+)\s+\[")
@@ -30,6 +34,12 @@ class DialogueClip:
     speaker: str
     start: float
     end: float
+
+
+@dataclass(frozen=True)
+class TrainingTarget:
+    vad: tuple[float, ...]
+    votes: tuple[float, ...]
 
 
 def dialogue_clips(root, split):
@@ -64,13 +74,34 @@ def find_dataset(path):
     raise ValueError(f"Expected IEMOCAP Session1–Session5 under {path}")
 
 
-def load_training_vad(root):
-    """Read the consensus valence, activation and dominance ratings for training only."""
+def vote_distribution(ballots):
+    """Each annotator contributes one vote, divided evenly over their selections."""
+    counts = Counter()
+    for ballot in ballots:
+        for category in ballot:
+            counts[category] += 1.0 / len(ballot)
+    return tuple(counts[category] / len(ballots) for category in VOTE_CATEGORIES)
+
+
+def load_training_targets(root):
+    """Read auxiliary annotations exclusively from the training sessions."""
     ratings = {}
+    ballots = defaultdict(list)
     for number in SESSIONS["train"]:
         folder = root / f"Session{number}" / "dialog/EmoEvaluation"
         for path in sorted(folder.glob("Ses*.txt")):
+            key = None
             for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                if line.startswith("C-"):
+                    # Exclude free-text comments, including any emotion names mentioned there.
+                    choices = line.partition(":")[2].partition("(")[0].split(";")
+                    ballot = {choice.strip() for choice in choices if choice.strip()}
+                    if not ballot:  # A few C- lines contain just a semicolon (abstention).
+                        continue
+                    if key is None or ballot.difference(VOTE_CATEGORIES):
+                        raise ValueError(f"Invalid categorical annotation for {key} in {path}")
+                    ballots[key].append(ballot)
+                    continue
                 match = ANNOTATION.match(line)
                 if not match:
                     continue
@@ -83,7 +114,12 @@ def load_training_vad(root):
                 if not closing or len(scores) != 3 or not all(map(math.isfinite, scores)) or key in ratings:
                     raise ValueError(f"Missing, invalid or duplicate VAD ratings for {key} in {path}")
                 ratings[key] = scores
-    return ratings
+    if missing := ratings.keys() - ballots.keys():
+        raise ValueError(f"Missing categorical annotations for {len(missing)} clips, including {min(missing)}")
+    return {
+        key: TrainingTarget(scores, vote_distribution(ballots[key]))
+        for key, scores in ratings.items()
+    }
 
 
 def load_split(root, split):
